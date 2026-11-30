@@ -16,16 +16,28 @@ export async function syncNothingCloud(user: NothingUser): Promise<SyncResult> {
 
   const headers = generateNothingAuthHeaders(activeToken);
 
-  // 1a. Fetch active cards
+  // 1a. Fetch active cards using APK CardListRequest1 contract (`page_no`, `page_size`, `hasNextPage`, `clientCreateTime`)
   const rawCardItems: any[] = [];
+  const seenActiveIds = new Set<string>();
+  const PAGE_SIZE = 100;
+  const MAX_PAGES = 200;
   let pageNo = 1;
   let hasMore = true;
+  let cursorClientCreateTime: number | undefined;
 
-  while (hasMore && pageNo <= 10) {
+  while (hasMore && pageNo <= MAX_PAGES) {
+    const requestBody: Record<string, any> = {
+      page_no: pageNo,
+      page_size: PAGE_SIZE,
+    };
+    if (typeof cursorClientCreateTime === 'number' && Number.isFinite(cursorClientCreateTime)) {
+      requestBody.clientCreateTime = cursorClientCreateTime;
+    }
+
     const res = await nothingFetch(`${NOTHING_BASE_URL}/storage/card/v1/list`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ pageNo, pageSize: 100 }),
+      body: JSON.stringify(requestBody),
     });
 
     if (res.status === 401 || res.status === 403) {
@@ -38,29 +50,121 @@ export async function syncNothingCloud(user: NothingUser): Promise<SyncResult> {
     }
 
     const data = await res.json();
-    const items: any[] = data?.data?.page_data || [];
-    rawCardItems.push(...items);
+    const pagePayload = data?.data;
+    const items: any[] = Array.isArray(pagePayload?.page_data) ? pagePayload.page_data : [];
 
-    if (items.length < 100) {
+    let addedCount = 0;
+    for (const item of items) {
+      const cid = item?.cardId || item?.card_id;
+      if (cid) {
+        if (seenActiveIds.has(cid)) continue;
+        seenActiveIds.add(cid);
+      }
+      rawCardItems.push(item);
+      addedCount++;
+    }
+
+    const serverHasNext = pagePayload?.hasNextPage;
+    const nextServerPageNo =
+      typeof pagePayload?.page_no === 'number' && pagePayload.page_no > 0
+        ? pagePayload.page_no + 1
+        : pageNo + 1;
+    const lastItem = items.length > 0 ? items[items.length - 1] : null;
+    const lastCreateTimeRaw = lastItem?.clientCreateTime ?? lastItem?.client_create_time;
+    const parsedCursor =
+      typeof lastCreateTimeRaw === 'number'
+        ? lastCreateTimeRaw
+        : typeof lastCreateTimeRaw === 'string' && lastCreateTimeRaw.trim() !== ''
+          ? Number(lastCreateTimeRaw)
+          : NaN;
+
+    if (items.length === 0 || addedCount === 0) {
       hasMore = false;
+    } else if (typeof serverHasNext === 'boolean') {
+      hasMore = serverHasNext;
     } else {
-      pageNo++;
+      const serverPageSize =
+        typeof pagePayload?.page_size === 'number' && pagePayload.page_size > 0
+          ? pagePayload.page_size
+          : 20;
+      hasMore = items.length >= serverPageSize;
+    }
+
+    if (hasMore) {
+      if (Number.isFinite(parsedCursor)) {
+        cursorClientCreateTime = parsedCursor;
+      }
+      pageNo = nextServerPageNo;
     }
   }
 
-  // 1b. Fetch trash / bin cards from Nothing Cloud restore endpoint
+  // 1b. Cross-check against DeltaSync (`storage/common/v1/list`) + `storage/card/v1/list/nopage`
+  let deltaTrashIds: string[] = [];
   try {
+    const deltaRes = await nothingFetch(`${NOTHING_BASE_URL}/storage/common/v1/list?sinceTime=0`, {
+      method: 'GET',
+      headers,
+    });
+    if (deltaRes.ok) {
+      const deltaJson = await deltaRes.json().catch(() => null);
+      const deltaCards: any[] = Array.isArray(deltaJson?.data?.card) ? deltaJson.data.card : [];
+      const deltaRestore: any[] = Array.isArray(deltaJson?.data?.restore) ? deltaJson.data.restore : [];
+
+      deltaTrashIds = deltaRestore
+        .map((r: any) => r?.cardId || r?.card_id)
+        .filter((id: any): id is string => typeof id === 'string' && Boolean(id.trim()));
+
+      const missingActiveIds = deltaCards
+        .map((c: any) => c?.cardId || c?.card_id)
+        .filter((id: any): id is string => typeof id === 'string' && Boolean(id.trim()) && !seenActiveIds.has(id));
+
+      const NOPAGE_BATCH_SIZE = 50;
+      for (let i = 0; i < missingActiveIds.length; i += NOPAGE_BATCH_SIZE) {
+        const batchIds = missingActiveIds.slice(i, i + NOPAGE_BATCH_SIZE);
+        const noPageRes = await nothingFetch(`${NOTHING_BASE_URL}/storage/card/v1/list/nopage`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ cardIds: batchIds }),
+        });
+        if (noPageRes.ok) {
+          const noPageJson = await noPageRes.json().catch(() => null);
+          const extraItems: any[] = Array.isArray(noPageJson?.data) ? noPageJson.data : [];
+          for (const item of extraItems) {
+            const cid = item?.cardId || item?.card_id;
+            if (cid) {
+              if (seenActiveIds.has(cid)) continue;
+              seenActiveIds.add(cid);
+            }
+            rawCardItems.push(item);
+          }
+        }
+      }
+    }
+  } catch (deltaErr) {
+    console.warn('Delta sync reconciliation skipped:', deltaErr);
+  }
+
+  // 1c. Fetch trash / bin cards from Nothing Cloud restore endpoint (`CardTrashListRequest1`)
+  try {
+    const trashBody: Record<string, any> =
+      deltaTrashIds.length > 0 ? { cardIds: deltaTrashIds } : { sinceTime: 0 };
     const restoreRes = await nothingFetch(`${NOTHING_BASE_URL}/storage/restore/v1/list`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ pageNo: 1, pageSize: 100 }),
+      body: JSON.stringify(trashBody),
     });
     if (restoreRes.ok) {
       const restoreJson = await restoreRes.json();
       const trashItems: any[] = Array.isArray(restoreJson?.data)
         ? restoreJson.data
         : restoreJson?.data?.page_data || [];
+      const seenTrashIds = new Set<string>();
       for (const item of trashItems) {
+        const cid = item?.cardId || item?.card_id;
+        if (cid) {
+          if (seenActiveIds.has(cid) || seenTrashIds.has(cid)) continue;
+          seenTrashIds.add(cid);
+        }
         rawCardItems.push({ ...item, _isTrash: true });
       }
     }
